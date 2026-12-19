@@ -125,10 +125,15 @@ pub fn epoll_add(epoll: u32, fd: u32) -> isize {
     linux::epoll_ctl_add(epoll, EPOLL_CTL_ADD, fd, Some(&event))
 }
 
-/// Waits for at most `timeout` milliseconds, or forever at `u32::MAX`.
-/// `events` holds 12 bytes per entry. An interruption counts as no events.
-pub fn epoll_wait(epoll: u32, events: &mut [u8], capacity: u32, timeout: u32) -> isize {
-    let answer = linux::epoll_wait(epoll, events, capacity, timeout);
+/// How many events one wait can give.
+pub const EVENTS: usize = 512;
+/// An event is 12 bytes: its flags, then the descriptor that it was registered with.
+pub const EVENT_BYTES: usize = EVENTS * 12;
+
+/// Waits for at most `timeout` milliseconds, or forever at `u32::MAX`, and
+/// gives how many events were written. An interruption counts as none.
+pub fn epoll_wait(epoll: u32, events: &mut [u8; EVENT_BYTES], timeout: u32) -> isize {
+    let answer = linux::epoll_wait(epoll, events, EVENTS as u32, timeout);
     if answer == EINTR { 0 } else { answer }
 }
 

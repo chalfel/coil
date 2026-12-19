@@ -18,8 +18,6 @@ pub(crate) const MAIN: usize = usize::MAX;
 /// No task.
 pub(crate) const NONE: usize = usize::MAX - 1;
 
-const EVENTS: usize = 512;
-
 pub type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 struct Slot {
@@ -159,7 +157,7 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         let mut future = pin!(future);
         let mut context = Context::from_waker(Waker::noop());
-        let mut events = vec![0u8; EVENTS * 12];
+        let mut events = [0u8; sys::EVENT_BYTES];
         self.shared.borrow_mut().is_main_ready = true;
         loop {
             let runs_main = {
@@ -230,7 +228,7 @@ impl Runtime {
                 };
                 (inner.epoll, timeout)
             };
-            let count = sys::epoll_wait(epoll, &mut events, EVENTS as u32, timeout);
+            let count = sys::epoll_wait(epoll, &mut events, timeout);
             if count < 0 {
                 panic!("epoll_wait failed");
             }
