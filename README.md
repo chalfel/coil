@@ -3,8 +3,9 @@
 An async runtime for [Rattle](https://github.com/anthropics/rattle): tasks, timers, channels and TCP,
 with one event loop per thread.
 
-> **Status: work in progress.** The logic is tested with rustc over a libc shim. It has not been through
-> Rattle's compiler yet, so expect fixes there.
+> **Status: early, but real.** It builds with Rattle's compiler with every proof checked, so the
+> executor, the reactor and the example are proved memory safe, and its tests pass under Rattle. It has
+> no functional contracts yet, and Rattle itself is a research preview that isn't security audited.
 
 ```rust
 use coil::{Handle, Task, TcpStream, run_on_threads};
@@ -53,6 +54,13 @@ fn main() {
 - **Fair.** Only the tasks that are ready when a turn starts run in it, so a task that keeps waking
   itself can't starve IO or timers.
 - **Timers in a heap**, with `epoll_wait`'s timeout as the only clock.
+
+## Numbers
+
+`examples/http` answers every request with a fixed response, with one task per connection. Built by
+Rattle at O3 with proofs, on an i7-14700F (28 threads), with `wrk -t8 -c256` on the same machine over
+loopback: 1.77M requests a second, and 18.1M with 16 requests pipelined. The example does no routing, so
+this measures the runtime and not a framework.
 
 ## API
 
