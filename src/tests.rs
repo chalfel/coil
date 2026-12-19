@@ -692,3 +692,296 @@ fn descriptors_are_reused_after_close() {
         }
     });
 }
+
+// ---- Deadlines
+
+#[test]
+fn a_read_gives_up_at_its_deadline() {
+    let (runtime, handle) = runtime();
+    let listener = match handle.listen_on(LOCAL, 0, false) {
+        Ok(listener) => listener,
+        Err(_) => panic!("no listener"),
+    };
+    let port = listener.port();
+    let sleeper = handle.clone();
+    drop(handle.spawn(async move {
+        if let Ok(stream) = listener.accept().await {
+            sleeper.sleep(millis(80)).await;
+            let _ = stream.write_all(b"late").await;
+            sleeper.sleep(millis(200)).await;
+        }
+    }));
+    let client = handle.clone();
+    runtime.block_on(async move {
+        let stream = match client.connect(LOCAL, port).await {
+            Ok(stream) => stream,
+            Err(_) => panic!("no connection"),
+        };
+        let mut buffer = [0u8; 8];
+        let deadline = client.deadline(millis(15));
+        let started = Instant::now();
+        assert!(stream.read_by(&mut buffer, &deadline).await == Err(crate::TIMED_OUT));
+        assert!(started.elapsed() >= millis(15) && started.elapsed() < millis(70));
+        assert!(deadline.has_passed());
+        // Moved, the same deadline lets the read through.
+        deadline.reset(millis(500));
+        assert!(!deadline.has_passed());
+        assert!(stream.read_by(&mut buffer, &deadline).await == Ok(4));
+        assert!(&buffer[..4] == b"late");
+    });
+}
+
+#[test]
+fn a_deadline_that_is_moved_later_does_not_fire_early() {
+    let (runtime, handle) = runtime();
+    let listener = match handle.listen_on(LOCAL, 0, false) {
+        Ok(listener) => listener,
+        Err(_) => panic!("no listener"),
+    };
+    let port = listener.port();
+    let sleeper = handle.clone();
+    drop(handle.spawn(async move {
+        if let Ok(stream) = listener.accept().await {
+            let mut round = 0;
+            while round < 5 {
+                sleeper.sleep(millis(12)).await;
+                let _ = stream.write_all(b"x").await;
+                round += 1;
+            }
+            sleeper.sleep(millis(300)).await;
+        }
+    }));
+    let client = handle.clone();
+    runtime.block_on(async move {
+        let stream = match client.connect(LOCAL, port).await {
+            Ok(stream) => stream,
+            Err(_) => panic!("no connection"),
+        };
+        let mut buffer = [0u8; 8];
+        let deadline = client.deadline(millis(30));
+        let mut round = 0;
+        // Each byte comes within the limit, though all of them take twice as long.
+        while round < 5 {
+            deadline.reset(millis(30));
+            assert!(stream.read_by(&mut buffer, &deadline).await == Ok(1));
+            round += 1;
+        }
+        deadline.reset(millis(20));
+        assert!(stream.read_by(&mut buffer, &deadline).await == Err(crate::TIMED_OUT));
+    });
+}
+
+#[test]
+fn a_write_gives_up_at_its_deadline() {
+    let (runtime, handle) = runtime();
+    let listener = match handle.listen_on(LOCAL, 0, false) {
+        Ok(listener) => listener,
+        Err(_) => panic!("no listener"),
+    };
+    let port = listener.port();
+    let sleeper = handle.clone();
+    // A peer that never reads.
+    drop(handle.spawn(async move {
+        if let Ok(_stream) = listener.accept().await {
+            sleeper.sleep(millis(2000)).await;
+        }
+    }));
+    let client = handle.clone();
+    runtime.block_on(async move {
+        let stream = match client.connect(LOCAL, port).await {
+            Ok(stream) => stream,
+            Err(_) => panic!("no connection"),
+        };
+        let bytes = vec![7u8; 64 * 1024 * 1024];
+        let deadline = client.deadline(millis(40));
+        assert!(stream.write_all_by(&bytes, &deadline).await == Err(crate::TIMED_OUT));
+    });
+}
+
+#[test]
+fn data_that_comes_with_the_end_is_not_lost() {
+    let (runtime, handle) = runtime();
+    let listener = match handle.listen_on(LOCAL, 0, false) {
+        Ok(listener) => listener,
+        Err(_) => panic!("no listener"),
+    };
+    let port = listener.port();
+    drop(handle.spawn(async move {
+        if let Ok(stream) = listener.accept().await {
+            let _ = stream.write_all(b"last words").await;
+        }
+    }));
+    let client = handle.clone();
+    runtime.block_on(async move {
+        let stream = match client.connect(LOCAL, port).await {
+            Ok(stream) => stream,
+            Err(_) => panic!("no connection"),
+        };
+        // Both the bytes and the end are there before the first read.
+        client.sleep(millis(30)).await;
+        let mut buffer = [0u8; 64];
+        let deadline = client.deadline(millis(500));
+        assert!(stream.read_by(&mut buffer, &deadline).await == Ok(10));
+        assert!(stream.read_by(&mut buffer, &deadline).await == Ok(0));
+    });
+}
+
+// ---- Aborting
+
+#[test]
+fn an_aborted_task_is_dropped_where_it_stopped() {
+    struct Flag(Rc<Cell<bool>>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let (runtime, handle) = runtime();
+    let dropped = Rc::new(Cell::new(false));
+    let reached = Rc::new(Cell::new(false));
+    let flag = Flag(dropped.clone());
+    let theirs = reached.clone();
+    let sleeper = handle.clone();
+    let task = handle.spawn(async move {
+        let _flag = flag;
+        sleeper.sleep(millis(20)).await;
+        theirs.set(true);
+    });
+    let main = handle.clone();
+    runtime.block_on(async move {
+        main.sleep(millis(5)).await;
+        assert!(main.tasks() == 1 && !dropped.get());
+        task.abort();
+        assert!(main.tasks() == 0 && dropped.get());
+        // Its timer still fires, and wakes nobody.
+        main.sleep(millis(40)).await;
+        assert!(!reached.get());
+        task.abort();
+    });
+}
+
+#[test]
+fn aborting_a_task_that_has_ended_spares_its_slot() {
+    let (runtime, handle) = runtime();
+    let main = handle.clone();
+    runtime.block_on(async move {
+        let first = main.spawn(async { 1 });
+        main.yield_now().await;
+        // The slot of the first task now belongs to the second.
+        let sleeper = main.clone();
+        let second = main.spawn(async move {
+            sleeper.sleep(millis(10)).await;
+            2
+        });
+        first.abort();
+        assert!(second.await == 2);
+    });
+}
+
+#[test]
+fn aborting_an_accept_loop_closes_its_listener() {
+    let (runtime, handle) = runtime();
+    let listener = match handle.listen_on(LOCAL, 0, false) {
+        Ok(listener) => listener,
+        Err(_) => panic!("no listener"),
+    };
+    let port = listener.port();
+    let accepting = handle.spawn(async move {
+        loop {
+            let _ = listener.accept().await;
+        }
+    });
+    let client = handle.clone();
+    runtime.block_on(async move {
+        assert!(client.connect(LOCAL, port).await.is_ok());
+        accepting.abort();
+        assert!(client.connect(LOCAL, port).await.is_err());
+    });
+}
+
+// ---- The semaphore
+
+#[test]
+fn a_semaphore_limits_how_many_run_at_once() {
+    let (runtime, handle) = runtime();
+    let semaphore = handle.semaphore(3);
+    let running = Rc::new(Cell::new(0u32));
+    let most = Rc::new(Cell::new(0u32));
+    let mut tasks = Vec::new();
+    let mut i = 0;
+    while i < 20 {
+        let semaphore = semaphore.clone();
+        let running = running.clone();
+        let most = most.clone();
+        let sleeper = handle.clone();
+        tasks.push(handle.spawn(async move {
+            let _permit = semaphore.acquire().await;
+            running.set(running.get() + 1);
+            if running.get() > most.get() {
+                most.set(running.get());
+            }
+            sleeper.sleep(millis(3)).await;
+            running.set(running.get() - 1);
+        }));
+        i += 1;
+    }
+    runtime.block_on(async move {
+        for task in tasks {
+            task.await;
+        }
+    });
+    assert!(most.get() == 3 && semaphore.available() == 3);
+}
+
+#[test]
+fn a_semaphore_serves_in_the_order_of_arrival() {
+    let (runtime, handle) = runtime();
+    let semaphore = handle.semaphore(1);
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let mut tasks = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        let semaphore = semaphore.clone();
+        let order = order.clone();
+        let sleeper = handle.clone();
+        tasks.push(handle.spawn(async move {
+            let _permit = semaphore.acquire().await;
+            order.borrow_mut().push(i);
+            sleeper.yield_now().await;
+        }));
+        i += 1;
+    }
+    runtime.block_on(async move {
+        for task in tasks {
+            task.await;
+        }
+    });
+    assert!(*order.borrow() == vec![0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn a_waiter_that_gives_up_does_not_hold_the_line() {
+    let (runtime, handle) = runtime();
+    let semaphore = handle.semaphore(1);
+    let main = handle.clone();
+    let got = Rc::new(Cell::new(false));
+    let theirs = got.clone();
+    runtime.block_on(async move {
+        let permit = semaphore.acquire().await;
+        // The first waiter gives up, and the second gets the permit.
+        let impatient = semaphore.clone();
+        let quitter = main.clone();
+        let first = main.spawn(async move { quitter.timeout(millis(10), impatient.acquire()).await.is_some() });
+        let patient = semaphore.clone();
+        let second = main.spawn(async move {
+            let _permit = patient.acquire().await;
+            theirs.set(true);
+        });
+        main.sleep(millis(30)).await;
+        assert!(!first.await);
+        drop(permit);
+        second.await;
+        assert!(semaphore.available() == 1);
+    });
+    assert!(got.get());
+}

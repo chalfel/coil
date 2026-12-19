@@ -1,7 +1,7 @@
 //! The executor and its reactor. A runtime belongs to one thread: its tasks
 //! never move, so they need no locks, no atomics and no `Send`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -27,12 +27,19 @@ struct Slot {
     is_queued: bool,
 }
 
-/// Who waits for a descriptor.
+/// Who waits for a descriptor, and what its last edges said.
 #[derive(Clone, Copy)]
-struct Waiters {
+struct Watch {
     reader: usize,
     writer: usize,
+    /// Cleared when a read finds nothing, and set again by the next edge.
+    can_read: bool,
+    can_write: bool,
+    /// The peer has finished or the socket has failed, so no more edges may come.
+    is_ended: bool,
 }
+
+const UNWATCHED: Watch = Watch { reader: NONE, writer: NONE, can_read: true, can_write: true, is_ended: false };
 
 pub(crate) struct Inner {
     epoll: u32,
@@ -42,7 +49,7 @@ pub(crate) struct Inner {
     is_main_ready: bool,
     /// The task that is being polled.
     pub(crate) current: usize,
-    fds: Vec<Waiters>,
+    fds: Vec<Watch>,
     timers: Timers,
     started: Instant,
 }
@@ -72,9 +79,9 @@ impl Inner {
     pub(crate) fn register(&mut self, fd: u32) -> isize {
         let slot = fd as usize;
         while self.fds.len() <= slot {
-            self.fds.push(Waiters { reader: NONE, writer: NONE });
+            self.fds.push(UNWATCHED);
         }
-        self.fds[slot] = Waiters { reader: NONE, writer: NONE };
+        self.fds[slot] = UNWATCHED;
         sys::epoll_add(self.epoll, fd)
     }
 
@@ -82,10 +89,10 @@ impl Inner {
     pub(crate) fn forget(&mut self, fd: u32) {
         let slot = fd as usize;
         if slot < self.fds.len() {
-            let waiters = self.fds[slot];
-            self.fds[slot] = Waiters { reader: NONE, writer: NONE };
-            self.wake(waiters.reader);
-            self.wake(waiters.writer);
+            let watch = self.fds[slot];
+            self.fds[slot] = UNWATCHED;
+            self.wake(watch.reader);
+            self.wake(watch.writer);
         }
     }
 
@@ -101,7 +108,55 @@ impl Inner {
         }
     }
 
-    fn insert(&mut self, task: Task) {
+    /// Whether a system call on the descriptor is worth trying.
+    pub(crate) fn is_ready(&self, fd: u32, is_write: bool) -> bool {
+        let slot = fd as usize;
+        if slot >= self.fds.len() {
+            return true;
+        }
+        if is_write { self.fds[slot].can_write } else { self.fds[slot].can_read }
+    }
+
+    /// Notes that a system call would have blocked, so the next one waits for an edge.
+    pub(crate) fn blocked(&mut self, fd: u32, is_write: bool) {
+        let slot = fd as usize;
+        if slot < self.fds.len() {
+            if is_write {
+                self.fds[slot].can_write = false;
+            } else {
+                self.fds[slot].can_read = false;
+            }
+        }
+    }
+
+    /// Notes that a read took all there was. If the peer has finished, no edge
+    /// would follow, so the next read still goes to the system and finds the end.
+    pub(crate) fn drained(&mut self, fd: u32) {
+        let slot = fd as usize;
+        if slot < self.fds.len() && !self.fds[slot].is_ended {
+            self.fds[slot].can_read = false;
+        }
+    }
+
+    pub(crate) fn push_timer(&mut self, deadline: u64) {
+        let task = self.current;
+        self.timers.push(deadline, task);
+    }
+
+    /// Drops a task where it stopped. One that is running, or has ended, is left alone.
+    fn abort(&mut self, id: usize) -> Option<Task> {
+        if id >= self.tasks.len() || !self.tasks[id].is_live {
+            return None;
+        }
+        let task = self.tasks[id].future.take();
+        if task.is_some() {
+            self.tasks[id].is_live = false;
+            self.free.push(id);
+        }
+        task
+    }
+
+    fn insert(&mut self, task: Task) -> usize {
         let slot = Slot { future: Some(task), is_live: true, is_queued: true };
         let id = match self.free.pop() {
             Some(id) => {
@@ -114,6 +169,7 @@ impl Inner {
             }
         };
         self.ready.push_back(id);
+        id
     }
 }
 
@@ -240,13 +296,18 @@ impl Runtime {
                 let flags = u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]]);
                 let fd = u32::from_le_bytes([events[at + 4], events[at + 5], events[at + 6], events[at + 7]]) as usize;
                 if fd < inner.fds.len() {
-                    let waiters = inner.fds[fd];
+                    let watch = inner.fds[fd];
                     let is_broken = flags & (sys::EPOLLERR | sys::EPOLLHUP) != 0;
+                    if is_broken || flags & sys::EPOLLRDHUP != 0 {
+                        inner.fds[fd].is_ended = true;
+                    }
                     if is_broken || flags & (sys::EPOLLIN | sys::EPOLLRDHUP) != 0 {
-                        inner.wake(waiters.reader);
+                        inner.fds[fd].can_read = true;
+                        inner.wake(watch.reader);
                     }
                     if is_broken || flags & sys::EPOLLOUT != 0 {
-                        inner.wake(waiters.writer);
+                        inner.fds[fd].can_write = true;
+                        inner.wake(watch.writer);
                     }
                 }
                 i += 1;
@@ -286,12 +347,28 @@ impl Drop for Runtime {
 struct JoinState<T> {
     value: Option<T>,
     waiter: usize,
+    is_done: bool,
 }
 
 /// Awaiting it gives the task's output. Dropping it lets the task run on alone.
 pub struct JoinHandle<T> {
     state: Rc<RefCell<JoinState<T>>>,
     shared: Shared,
+    task: usize,
+}
+
+impl<T> JoinHandle<T> {
+    /// Drops the task where it stopped, along with all it owns. Its output
+    /// then never comes, so don't await the handle afterwards. Aborting a task
+    /// that has ended, or the one that is running, does nothing.
+    pub fn abort(&self) {
+        if self.state.borrow().is_done {
+            return;
+        }
+        let task = self.shared.borrow_mut().abort(self.task);
+        // Dropped with nothing borrowed, since its destructors may use the runtime.
+        drop(task);
+    }
 }
 
 impl<T> Future for JoinHandle<T> {
@@ -340,6 +417,28 @@ impl Future for Sleep {
     }
 }
 
+/// A time limit for reads and writes, which can be moved. However often it is
+/// moved, at most one timer is pending for it, so a limit per request costs
+/// no more than a limit per connection.
+pub struct Deadline {
+    shared: Shared,
+    pub(crate) limit: Cell<u64>,
+    /// When the pending timer fires, or 0.
+    pub(crate) armed: Cell<u64>,
+}
+
+impl Deadline {
+    /// Moves the limit to `duration` from now.
+    pub fn reset(&self, duration: Duration) {
+        let now = self.shared.borrow().now();
+        self.limit.set(now.saturating_add(duration.as_nanos() as u64));
+    }
+
+    pub fn has_passed(&self) -> bool {
+        self.shared.borrow().now() >= self.limit.get()
+    }
+}
+
 pub struct Yield {
     shared: Shared,
     has_yielded: bool,
@@ -379,7 +478,7 @@ impl<F: Future> Future for Timeout<F> {
 impl Handle {
     /// Starts a task on this thread's runtime.
     pub fn spawn<T: 'static, F: Future<Output = T> + 'static>(&self, future: F) -> JoinHandle<T> {
-        let state = Rc::new(RefCell::new(JoinState { value: None, waiter: NONE }));
+        let state = Rc::new(RefCell::new(JoinState { value: None, waiter: NONE, is_done: false }));
         let theirs = state.clone();
         let shared = self.shared.clone();
         let task: Task = Box::pin(async move {
@@ -387,18 +486,25 @@ impl Handle {
             let waiter = {
                 let mut state = theirs.borrow_mut();
                 state.value = Some(value);
+                state.is_done = true;
                 state.waiter
             };
             shared.borrow_mut().wake(waiter);
         });
-        self.shared.borrow_mut().insert(task);
-        JoinHandle { state, shared: self.shared.clone() }
+        let task = self.shared.borrow_mut().insert(task);
+        JoinHandle { state, shared: self.shared.clone(), task }
     }
 
     /// Completes after at least `duration`.
     pub fn sleep(&self, duration: Duration) -> Sleep {
         let deadline = self.shared.borrow().now().saturating_add(duration.as_nanos() as u64);
         Sleep { shared: self.shared.clone(), deadline, is_set: false }
+    }
+
+    /// A limit of `duration` from now, for `TcpStream::read_by` and `write_all_by`.
+    pub fn deadline(&self, duration: Duration) -> Deadline {
+        let limit = self.shared.borrow().now().saturating_add(duration.as_nanos() as u64);
+        Deadline { shared: self.shared.clone(), limit: Cell::new(limit), armed: Cell::new(0) }
     }
 
     /// Lets every other ready task run once before the caller goes on.

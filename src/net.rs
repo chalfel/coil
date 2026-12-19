@@ -5,34 +5,51 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::runtime::{Handle, Shared};
+use crate::runtime::{Deadline, Handle, Shared};
 use crate::sys;
 
 const BACKLOG: u32 = 4096;
 
-/// Is pending once, until the descriptor's next edge.
+/// What a read or a write gives when its deadline passes: `-ETIMEDOUT`.
+pub const TIMED_OUT: isize = -110;
+
+/// Is pending until the descriptor's next edge. It gives `false` if the
+/// deadline passes first.
 struct Wait<'a> {
     shared: &'a Shared,
     fd: u32,
     is_write: bool,
-    is_armed: bool,
+    deadline: Option<&'a Deadline>,
 }
 
 impl Future for Wait<'_> {
-    type Output = ();
+    type Output = bool;
 
-    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-        if self.is_armed {
-            return Poll::Ready(());
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<bool> {
+        let mut inner = self.shared.borrow_mut();
+        if inner.is_ready(self.fd, self.is_write) {
+            return Poll::Ready(true);
         }
-        self.is_armed = true;
-        self.shared.borrow_mut().wait_for(self.fd, self.is_write);
+        inner.wait_for(self.fd, self.is_write);
+        if let Some(deadline) = self.deadline {
+            let now = inner.now();
+            let limit = deadline.limit.get();
+            if now >= limit {
+                return Poll::Ready(false);
+            }
+            // The pending timer is reused unless it has fired, or the limit was moved earlier.
+            let armed = deadline.armed.get();
+            if armed <= now || armed > limit {
+                inner.push_timer(limit);
+                deadline.armed.set(limit);
+            }
+        }
         Poll::Pending
     }
 }
 
-fn wait(shared: &Shared, fd: u32, is_write: bool) -> Wait<'_> {
-    Wait { shared, fd, is_write, is_armed: false }
+fn wait<'a>(shared: &'a Shared, fd: u32, is_write: bool, deadline: Option<&'a Deadline>) -> Wait<'a> {
+    Wait { shared, fd, is_write, deadline }
 }
 
 pub struct TcpListener {
@@ -63,7 +80,8 @@ impl TcpListener {
             if answer != sys::EAGAIN {
                 return Err(answer);
             }
-            wait(&self.shared, self.fd, false).await;
+            self.shared.borrow_mut().blocked(self.fd, false);
+            wait(&self.shared, self.fd, false, None).await;
         }
     }
 }
@@ -85,25 +103,63 @@ impl TcpStream {
         Ok(TcpStream { shared: shared.clone(), fd })
     }
 
-    /// Reads at least one byte, unless the peer has finished: then it gives 0.
-    pub async fn read(&self, buffer: &mut [u8]) -> Result<usize, isize> {
+    async fn read_some(&self, buffer: &mut [u8], deadline: Option<&Deadline>) -> Result<usize, isize> {
         loop {
+            if !self.shared.borrow().is_ready(self.fd, false) {
+                if !wait(&self.shared, self.fd, false, deadline).await {
+                    return Err(TIMED_OUT);
+                }
+            }
             let answer = sys::recv(self.fd, buffer);
+            if answer >= 0 {
+                // A read that didn't fill the buffer emptied the socket, and
+                // the next edge says when there is more: that saves a system
+                // call per read.
+                if (answer as usize) < buffer.len() {
+                    self.shared.borrow_mut().drained(self.fd);
+                }
+                return Ok(answer as usize);
+            }
+            if answer != sys::EAGAIN {
+                return Err(answer);
+            }
+            self.shared.borrow_mut().blocked(self.fd, false);
+        }
+    }
+
+    async fn write_some(&self, bytes: &[u8], deadline: Option<&Deadline>) -> Result<usize, isize> {
+        loop {
+            if !self.shared.borrow().is_ready(self.fd, true) {
+                if !wait(&self.shared, self.fd, true, deadline).await {
+                    return Err(TIMED_OUT);
+                }
+            }
+            let answer = sys::send(self.fd, bytes);
             if answer >= 0 {
                 return Ok(answer as usize);
             }
             if answer != sys::EAGAIN {
                 return Err(answer);
             }
-            wait(&self.shared, self.fd, false).await;
+            self.shared.borrow_mut().blocked(self.fd, true);
         }
+    }
+
+    /// Reads at least one byte, unless the peer has finished: then it gives 0.
+    pub async fn read(&self, buffer: &mut [u8]) -> Result<usize, isize> {
+        self.read_some(buffer, None).await
+    }
+
+    /// Like `read`, but gives `Err(TIMED_OUT)` if nothing comes before the deadline.
+    pub async fn read_by(&self, buffer: &mut [u8], deadline: &Deadline) -> Result<usize, isize> {
+        self.read_some(buffer, Some(deadline)).await
     }
 
     /// Fills the whole buffer. It gives `false` if the peer finished first.
     pub async fn read_exact(&self, buffer: &mut [u8]) -> Result<bool, isize> {
         let mut filled = 0;
         while filled < buffer.len() {
-            let count = self.read(&mut buffer[filled..]).await?;
+            let count = self.read_some(&mut buffer[filled..], None).await?;
             if count == 0 {
                 return Ok(false);
             }
@@ -114,22 +170,23 @@ impl TcpStream {
 
     /// Writes some of the bytes, and says how many.
     pub async fn write(&self, bytes: &[u8]) -> Result<usize, isize> {
-        loop {
-            let answer = sys::send(self.fd, bytes);
-            if answer >= 0 {
-                return Ok(answer as usize);
-            }
-            if answer != sys::EAGAIN {
-                return Err(answer);
-            }
-            wait(&self.shared, self.fd, true).await;
-        }
+        self.write_some(bytes, None).await
     }
 
     pub async fn write_all(&self, bytes: &[u8]) -> Result<(), isize> {
         let mut sent = 0;
         while sent < bytes.len() {
-            sent += self.write(&bytes[sent..]).await?;
+            sent += self.write_some(&bytes[sent..], None).await?;
+        }
+        Ok(())
+    }
+
+    /// Like `write_all`, but gives `Err(TIMED_OUT)` if the peer doesn't take
+    /// the bytes before the deadline.
+    pub async fn write_all_by(&self, bytes: &[u8], deadline: &Deadline) -> Result<(), isize> {
+        let mut sent = 0;
+        while sent < bytes.len() {
+            sent += self.write_some(&bytes[sent..], Some(deadline)).await?;
         }
         Ok(())
     }
@@ -176,7 +233,8 @@ impl Handle {
         }
         let stream = TcpStream::watched(&self.shared, fd as u32)?;
         if answer == sys::EINPROGRESS {
-            wait(&self.shared, stream.fd, true).await;
+            self.shared.borrow_mut().blocked(stream.fd, true);
+            wait(&self.shared, stream.fd, true, None).await;
             let error = sys::take_error(stream.fd);
             if error < 0 {
                 return Err(error);
