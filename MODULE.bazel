@@ -1,4 +1,4 @@
-"""coil: a async runtime for Rattle."""
+"""coil: an async runtime for Rattle."""
 
 module(name = "coil")
 
