@@ -985,3 +985,210 @@ fn a_waiter_that_gives_up_does_not_hold_the_line() {
     });
     assert!(got.get());
 }
+
+// ---- The cryptography of TLS
+
+fn hex(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::new();
+    for byte in bytes {
+        out.push(digits[(*byte >> 4) as usize] as char);
+        out.push(digits[(*byte & 15) as usize] as char);
+    }
+    out
+}
+
+fn unhex<const N: usize>(text: &str) -> [u8; N] {
+    let text = text.as_bytes();
+    assert!(text.len() == N * 2);
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        let high = (text[i * 2] as char).to_digit(16).unwrap_or(0);
+        let low = (text[i * 2 + 1] as char).to_digit(16).unwrap_or(0);
+        out[i] = (high << 4 | low) as u8;
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn sha256_in_pieces() {
+    use crate::cipher::{Sha256, sha256};
+    assert!(hex(&sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert!(hex(&sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let message = vec![b'a'; 200];
+    let mut cut = 0;
+    while cut <= 200 {
+        let mut hash = Sha256::new();
+        hash.update(&message[..cut]);
+        // A fork hashes on its own.
+        let fork = hash;
+        hash.update(&message[cut..]);
+        assert!(hash.finish() == sha256(&message));
+        assert!(fork.finish() == sha256(&message[..cut]));
+        cut += 13;
+    }
+}
+
+#[test]
+fn hkdf_of_rfc_5869() {
+    use crate::cipher::{expand, extract};
+    let salt: [u8; 13] = unhex("000102030405060708090a0b0c");
+    let secret = extract(&salt, &[0x0b; 22]);
+    assert!(hex(&secret) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    let info: [u8; 10] = unhex("f0f1f2f3f4f5f6f7f8f9");
+    assert!(hex(&expand(&secret, &info)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
+}
+
+#[test]
+fn x25519_of_rfc_7748() {
+    use crate::cipher::{x25519, x25519_public};
+    let alice: [u8; 32] = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let bob: [u8; 32] = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let alice_public = x25519_public(&alice);
+    let bob_public = x25519_public(&bob);
+    assert!(hex(&alice_public) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    assert!(hex(&bob_public) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+    assert!(hex(&x25519(&alice, &bob_public)) == shared);
+    assert!(hex(&x25519(&bob, &alice_public)) == shared);
+    // The first test vector of the RFC, whose point has its top bit set.
+    let scalar: [u8; 32] = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    let point: [u8; 32] = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    assert!(hex(&x25519(&scalar, &point)) == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    // A point of small order gives zeros, which a handshake must refuse.
+    assert!(x25519(&alice, &[0u8; 32]) == [0u8; 32]);
+}
+
+#[test]
+fn chacha20_poly1305_of_rfc_8439() {
+    use crate::cipher::{open, seal};
+    let key: [u8; 32] = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    let nonce: [u8; 12] = unhex("070000004041424344454647");
+    let aad: [u8; 12] = unhex("50515253c0c1c2c3c4c5c6c7");
+    let text = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut data = text.to_vec();
+    seal(&key, &nonce, &aad, &mut data);
+    assert!(data.len() == text.len() + 16);
+    assert!(hex(&data[..16]) == "d31a8d34648e60db7b86afbc53ef7ec2");
+    assert!(hex(&data[text.len()..]) == "1ae10b594f09e26a7e902ecbd0600691");
+    let sealed = data.clone();
+    assert!(open(&key, &nonce, &aad, &mut data));
+    assert!(data == text);
+
+    // Anything changed fails the check, and leaves the data as it was.
+    let mut i = 0;
+    while i < sealed.len() {
+        let mut damaged = sealed.clone();
+        damaged[i] ^= 1;
+        assert!(!open(&key, &nonce, &aad, &mut damaged));
+        assert!(damaged.len() == sealed.len());
+        i += 7;
+    }
+    let mut other = sealed.clone();
+    assert!(!open(&key, &nonce, &aad[..11], &mut other));
+    let mut short = sealed[..15].to_vec();
+    assert!(!open(&key, &nonce, &aad, &mut short));
+}
+
+#[test]
+fn seals_and_opens_every_length() {
+    use crate::cipher::{open, seal};
+    let key = [7u8; 32];
+    let nonce = [9u8; 12];
+    let mut length = 0;
+    while length < 200 {
+        let mut text = Vec::new();
+        let mut i = 0;
+        while i < length {
+            text.push((i * 31 + length) as u8);
+            i += 1;
+        }
+        let mut data = text.clone();
+        seal(&key, &nonce, b"header", &mut data);
+        assert!(open(&key, &nonce, b"header", &mut data));
+        assert!(data == text);
+        length += 1;
+    }
+}
+
+#[test]
+fn the_key_schedule_of_rfc_8448() {
+    use crate::tls::{Schedule, finished};
+    let shared: [u8; 32] = unhex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    let hello_hash: [u8; 32] = unhex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
+    let schedule = Schedule::new(&shared, &hello_hash);
+    assert!(hex(&schedule.client_handshake) == "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21");
+    assert!(hex(&schedule.server_handshake) == "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+    let finished_hash: [u8; 32] = unhex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
+    let (client, server) = schedule.application(&finished_hash);
+    assert!(hex(&client) == "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5");
+    assert!(hex(&server) == "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643");
+    assert!(hex(&finished(&schedule.server_handshake, &finished_hash)) == "c5486af1426697c43c18dab6a79ef816a2188023ea743133b7e3b15a2c05c955");
+}
+
+#[test]
+fn a_client_hello_is_well_formed() {
+    use crate::tls::client_hello;
+    let hello = client_hello(&[1; 32], &[2; 32], &[3; 32], Some("example.com"));
+    assert!(hello[0] == 1);
+    let length = (hello[1] as usize) << 16 | (hello[2] as usize) << 8 | hello[3] as usize;
+    assert!(length == hello.len() - 4);
+    // Version, random, session, one cipher suite, no compression.
+    assert!(hello[4..6] == [3, 3] && hello[6..38] == [1; 32] && hello[38] == 32 && hello[39..71] == [2; 32]);
+    assert!(hello[71..77] == [0, 2, 0x13, 0x03, 1, 0]);
+    let extensions = (hello[77] as usize) << 8 | hello[78] as usize;
+    assert!(extensions == hello.len() - 79);
+    // Every extension's length adds up, and the name and the key are in them.
+    let mut at = 79;
+    let mut kinds = Vec::new();
+    while at < hello.len() {
+        kinds.push((hello[at] as usize) << 8 | hello[at + 1] as usize);
+        at += 4 + ((hello[at + 2] as usize) << 8 | hello[at + 3] as usize);
+    }
+    assert!(at == hello.len());
+    assert!(kinds == [0, 43, 10, 13, 51]);
+    assert!(hello[88..99] == *b"example.com");
+    assert!(hello[hello.len() - 32..] == [3; 32]);
+    let without = client_hello(&[1; 32], &[2; 32], &[3; 32], None);
+    assert!(without.len() == hello.len() - 20);
+}
+
+#[test]
+fn a_server_hello_is_read_strictly() {
+    use crate::tls::server_hello;
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[5; 32]);
+    body.push(32);
+    body.extend_from_slice(&[2; 32]);
+    body.extend_from_slice(&[0x13, 0x03, 0]);
+    body.extend_from_slice(&[0, 46, 0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32]);
+    body.extend_from_slice(&[8; 32]);
+    assert!(server_hello(&body) == Some([8; 32]));
+
+    // Every shorter body is refused, and none panics.
+    let mut length = 0;
+    while length < body.len() {
+        assert!(server_hello(&body[..length]).is_none());
+        length += 1;
+    }
+    // Another cipher suite, TLS 1.2, another group, compression.
+    let mut other = body.clone();
+    other[68] = 0x01;
+    assert!(server_hello(&other).is_none());
+    let mut other = body.clone();
+    other[77] = 3;
+    assert!(server_hello(&other).is_none());
+    let mut other = body.clone();
+    other[83] = 23;
+    assert!(server_hello(&other).is_none());
+    let mut other = body.clone();
+    other[69] = 1;
+    assert!(server_hello(&other).is_none());
+    // A request to try again, which this client doesn't answer.
+    let mut retry = body.clone();
+    let marker: [u8; 32] = unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c");
+    retry[2..34].copy_from_slice(&marker);
+    assert!(server_hello(&retry).is_none());
+}

@@ -160,3 +160,16 @@ pub fn close(fd: u32) {
         linux::close(fd);
     }
 }
+
+/// Fills some of `buffer` from the kernel's generator, and says how much.
+pub fn random(buffer: &mut [u8]) -> isize {
+    loop {
+        if buffer.is_empty() {
+            return 0;
+        }
+        let answer = linux::getrandom(buffer, 0);
+        if answer != EINTR {
+            return answer;
+        }
+    }
+}

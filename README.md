@@ -84,8 +84,24 @@ this measures the runtime and not a framework.
 | `handle.listen`, `listen_on`, `connect` | TCP |
 | `TcpStream::read`, `read_exact`, `write`, `write_all` | Through `&self`, so one task can read while another writes |
 | `TcpStream::read_by`, `write_all_by` | The same, giving `Err(TIMED_OUT)` once a `Deadline` passes |
+| `TlsStream::connect_unverified(stream, name)` | TLS 1.3 over a stream that has connected, with `read`, `read_by`, `write_all`, `close` |
+| `cipher::{sha256, hmac, x25519, seal, open}` | What TLS is made of: SHA-256, HKDF, X25519, ChaCha20-Poly1305 |
 
 A `Handle` is passed to whatever needs the runtime; there is no global one.
+
+## TLS
+
+`TlsStream` is a TLS 1.3 client written here from the RFCs, with no dependency: X25519 for the key
+exchange and `TLS_CHACHA20_POLY1305_SHA256` for the records, which nearly every current server offers. It
+checks the server's Finished message, answers key updates and reads session tickets without using them.
+
+**It doesn't check the server's certificate yet**, which is why the function is called
+`connect_unverified`. The connection is encrypted and nobody who only listens can read or change it,
+but somebody who can stand between the two ends can pose as the server. That is PostgreSQL's
+`sslmode=require`, and less than a browser gives. The cryptography avoids branches on secrets but
+hasn't been measured for timing, and none of it is audited.
+
+`examples/tls` fetches a page from any HTTPS server.
 
 ## Testing
 
@@ -96,13 +112,14 @@ bazel test //:coil_test   # under Rattle
 
 The tests cover the timer heap, spawning and joining, fairness, time, channels, and TCP over loopback:
 megabytes in both directions at once, hundreds of connections, timeouts, deadlines, refused
-connections, the semaphore's order and aborting. CI runs both: the rustc build, and Rattle's build with every proof checked, in the
+connections, the semaphore's order and aborting. The cryptography is checked against the vectors of
+RFC 5869, 7748, 8439 and 8448. CI runs both: the rustc build, and Rattle's build with every proof checked, in the
 [rattlec](https://github.com/chalfel/rattlec) image.
 
 ## Not there yet
 
-Waking a task from another thread, a blocking-work pool, UDP and Unix sockets, files, DNS, TLS,
-bounded channels, and `select` over several futures. A timer isn't removed when what set it is dropped:
+Waking a task from another thread, a blocking-work pool, UDP and Unix sockets, files, DNS, certificate
+checking and client certificates in TLS, TLS 1.2, a TLS server, bounded channels, and `select` over several futures. A timer isn't removed when what set it is dropped:
 it fires once, to no effect.
 
 ## License
