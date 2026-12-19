@@ -7,9 +7,18 @@ permissions:
   contents: read
 jobs:
   shim:
-    # Rattle's compiler takes hours to bootstrap, so CI checks the logic with rustc.
+    # The same sources under rustc, over the libc shim: quick, and it checks no proof.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: ./shim/test.sh
+  proofs:
+    # Rattle's compiler, built: https://github.com/chalfel/rattlec. This checks every proof.
+    runs-on: ubuntu-latest
+    container: ghcr.io/chalfel/rattlec:rattle-3237c1496bb7
+    steps:
+      - uses: actions/checkout@v4
+      # MODULE.bazel looks for Rattle beside this checkout.
+      - run: ln -s /opt/rattle-src ../rattle-src
+      - run: bazel test //:coil_test //examples/http
