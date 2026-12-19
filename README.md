@@ -3,9 +3,14 @@
 An async runtime for [Rattle](https://github.com/anthropics/rattle): tasks, timers, channels and TCP,
 with one event loop per thread.
 
-> **Status: early, but real.** It builds with Rattle's compiler with every proof checked, so the
-> executor, the reactor and the example are proved memory safe, and its tests pass under Rattle. It has
-> no functional contracts yet, and Rattle itself is a research preview that isn't security audited.
+> **Status: alpha.** It builds with Rattle's compiler with every proof checked, so the executor, the
+> reactor and the example are proved memory safe, and its tests pass under Rattle. Its API may still
+> change, it has no functional contracts yet, and Rattle itself is a research preview that isn't
+> security audited.
+
+It is what [venom](https://github.com/chalfel/venom) serves HTTP on and what
+[fang](https://github.com/chalfel/fang) talks to PostgreSQL on.
+[venom-todo](https://github.com/chalfel/venom-todo) is an app that uses the three.
 
 ```rust
 use coil::{Handle, Task, TcpStream, run_on_threads};
@@ -50,7 +55,10 @@ fn main() {
 - **No wakers.** Since tasks stay put, the reactor records which task waits for which descriptor, timer
   or channel, and queues it directly. Futures are polled with a no-op waker.
 - **Try first, wait on the edge.** Each IO call makes its system call at once and waits only if that
-  would block. Descriptors are registered once, edge-triggered, and never modified.
+  would block. Descriptors are registered once, edge-triggered, and never modified. A read that didn't
+  fill its buffer has emptied the socket, so the next one waits for an edge without asking the system.
+- **Deadlines that cost one timer.** A `Deadline` can be moved as often as a request comes, and still
+  has at most one timer pending, so a time limit on every read doesn't fill the heap.
 - **Fair.** Only the tasks that are ready when a turn starts run in it, so a task that keeps waking
   itself can't starve IO or timers.
 - **Timers in a heap**, with `epoll_wait`'s timeout as the only clock.
@@ -59,7 +67,7 @@ fn main() {
 
 `examples/http` answers every request with a fixed response, with one task per connection. Built by
 Rattle at O3 with proofs, on an i7-14700F (28 threads), with `wrk -t8 -c256` on the same machine over
-loopback: 1.77M requests a second, and 18.1M with 16 requests pipelined. The example does no routing, so
+loopback: 1.75M requests a second, and 18.3M with 16 requests pipelined. The example does no routing, so
 this measures the runtime and not a framework.
 
 ## API
@@ -68,11 +76,14 @@ this measures the runtime and not a framework.
 |---|---|
 | `Runtime::new`, `block_on`, `handle` | A runtime for the calling thread |
 | `run_on_threads(n, start)` | One runtime on each of `n` threads |
-| `handle.spawn(future)` | A task, and a `JoinHandle` that gives its output |
+| `handle.spawn(future)` | A task, and a `JoinHandle` that gives its output, or aborts it |
 | `handle.sleep`, `timeout`, `yield_now` | Time |
+| `handle.deadline(duration)` | A limit for reads and writes, which `reset` moves |
 | `handle.channel()` | An unbounded queue between tasks |
+| `handle.semaphore(permits)` | Permits that tasks wait for in turn, as for a pool |
 | `handle.listen`, `listen_on`, `connect` | TCP |
 | `TcpStream::read`, `read_exact`, `write`, `write_all` | Through `&self`, so one task can read while another writes |
+| `TcpStream::read_by`, `write_all_by` | The same, giving `Err(TIMED_OUT)` once a `Deadline` passes |
 
 A `Handle` is passed to whatever needs the runtime; there is no global one.
 
@@ -84,12 +95,14 @@ bazel test //:coil_test   # under Rattle
 ```
 
 The tests cover the timer heap, spawning and joining, fairness, time, channels, and TCP over loopback:
-megabytes in both directions at once, hundreds of connections, timeouts, and refused connections.
+megabytes in both directions at once, hundreds of connections, timeouts, deadlines, refused
+connections, the semaphore's order and aborting.
 
 ## Not there yet
 
 Waking a task from another thread, a blocking-work pool, UDP and Unix sockets, files, DNS, TLS,
-bounded channels, `select` over several futures, and cancelling a task by its handle.
+bounded channels, and `select` over several futures. A timer isn't removed when what set it is dropped:
+it fires once, to no effect.
 
 ## License
 
