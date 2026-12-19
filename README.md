@@ -96,7 +96,8 @@ bazel test //:coil_test   # under Rattle
 
 The tests cover the timer heap, spawning and joining, fairness, time, channels, and TCP over loopback:
 megabytes in both directions at once, hundreds of connections, timeouts, deadlines, refused
-connections, the semaphore's order and aborting.
+connections, the semaphore's order and aborting. CI runs both: the rustc build, and Rattle's build with every proof checked, in the
+[rattlec](https://github.com/chalfel/rattlec) image.
 
 ## Not there yet
 
