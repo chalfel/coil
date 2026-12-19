@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "http",
+    o3 = True,
+    deps = [
+        "//:coil",
+        "@rattle//library/std",
+    ],
+)

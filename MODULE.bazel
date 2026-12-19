@@ -1,0 +1,10 @@
+"""coil: a async runtime for Rattle."""
+
+module(name = "coil")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # A checkout of https://github.com/anthropics/rattle, with its compiler built.
+    path = "../rattle-src/rattle",
+)
